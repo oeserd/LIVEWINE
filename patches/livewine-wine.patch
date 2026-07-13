@@ -4243,7 +4243,7 @@ index d432eb3c1a..405ba57c48 100644
          return 0;
      }
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
-index 297695749a..61ef77c5ee 100644
+index 297695749a..8a93f04157 100644
 --- a/dlls/winex11.drv/window.c
 +++ b/dlls/winex11.drv/window.c
 @@ -915,6 +915,30 @@ static void window_set_wm_normal_hints( struct x11drv_win_data *data, XSizeHints
@@ -4339,6 +4339,30 @@ index 297695749a..61ef77c5ee 100644
      /* Ignore fullscreen config changes when it's still on the same monitor. This is needed because
       * adding __NET_WM_STATE_FULLSCREEN will make WMs move the window to cover exactly the monitor
       * rect. If the application sets a visible rect slightly larger than the monitor rect and insists
+@@ -2157,6 +2220,23 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags,
+     if (data->is_offscreen) OffsetRect( &new_rect, window_rect.left - old_rects->window.left,
+                                         window_rect.top - old_rects->window.top );
+
++    /* Keep Win32-to-X11 synchronization symmetric with
++     * window_update_client_config(). Xwayland may only preserve edges on the
++     * integer monitor scale; sending a sub-scale Win32 correction back to the
++     * window manager makes it snap to the same host rectangle and report it
++     * again, creating an endless resize feedback loop. */
++    if (data->managed && !is_virtual_desktop() && data->desired_state.wm_state == NormalState &&
++        !data->wm_state_serial && !data->net_wm_state_serial && !data->mwm_hints_serial &&
++        !data->configure_serial && EqualRect( &data->desired_state.rect, &data->pending_state.rect ) &&
++        EqualRect( &data->pending_state.rect, &data->current_state.rect ) &&
++        config_matches_dpi_rounding( data, &new_rect, &data->current_state.rect ))
++    {
++        TRACE( "window %p/%lx ignoring rounded Win32 config %s for %s\n", data->hwnd,
++               data->whole_window, wine_dbgstr_rect(&new_rect),
++               wine_dbgstr_rect(&data->current_state.rect) );
++        new_rect = data->current_state.rect;
++    }
++
+     window_set_config( data, new_rect, above );
+ }
+
 diff --git a/include/Makefile.in b/include/Makefile.in
 index 72a8d43988..f5a4487ee7 100644
 --- a/include/Makefile.in
