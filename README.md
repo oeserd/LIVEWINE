@@ -58,6 +58,8 @@ Once the custom Wine build and `ableton-prefix` exist:
 
 `run-ableton.sh` defaults `LIVEWINE_X11_MIN_VISIBLE_SIZE` to `800x643`, expressed at 96 DPI. Set it to an empty value to disable the X11 minimum or override it for a different Live layout; Wine scales it to the active prefix DPI.
 
+The launcher also defaults `LIVEWINE_CPU_TOPOLOGY` to `4s:0,16,1,17,2,18,3,19`, exposing four SMT core pairs (eight logical processors) on the original Ryzen 9 5950X host. This keeps Live's real-time worker pool bounded. Override it with Proton-compatible `WINE_CPU_TOPOLOGY` syntax through `LIVEWINE_CPU_TOPOLOGY`, for example `LIVEWINE_CPU_TOPOLOGY=8` for automatic selection of eight host CPUs.
+
 Set 200% Wine DPI for the prefix with:
 
 ```sh

@@ -4458,3 +4458,953 @@ index 0000000000..1ab9bded29
 +}
 +
 +#endif /* __WINE_APPDEFAULTS_H */
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 730a0cd9a94251c79577186b488a491747f48cf8..20fc9b2dcd02244ca1d613b9ba60cb5c8ae138b4 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1604,6 +1604,7 @@ void process_exit_wrapper( int status )
+  */
+ size_t server_init_process(void)
+ {
++    const struct cpu_topology_override *cpu_override;
+     const char *arch = getenv( "WINEARCH" );
+     const char *env_socket = getenv( "WINESERVERSOCKET" );
+     struct thread_data *data = get_thread_data();
+@@ -1676,8 +1677,12 @@ size_t server_init_process(void)
+ 
+     reply_pipe = init_thread_pipe( data );
+ 
++    fill_cpu_override();
++    cpu_override = get_cpu_topology_override();
++
+     SERVER_START_REQ( init_first_thread )
+     {
++        if (cpu_override) wine_server_add_data( req, cpu_override, sizeof(*cpu_override) );
+         req->unix_pid    = getpid();
+         req->unix_tid    = get_unix_tid();
+         req->reply_fd    = reply_pipe;
+diff --git a/dlls/ntdll/unix/system.c b/dlls/ntdll/unix/system.c
+index 2d6e3184ac9a56993902d026b59accf16e9bdcd7..03291509bc82d209de9c93d943231ac0f56024ef 100644
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -316,6 +316,11 @@ static unsigned int logical_proc_info_len, logical_proc_info_alloc_len;
+ static SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *logical_proc_info_ex;
+ static unsigned int logical_proc_info_ex_size, logical_proc_info_ex_alloc_size;
+ static ULONG_PTR system_cpu_mask;
++static struct
++{
++    struct cpu_topology_override mapping;
++    ULONG_PTR siblings_mask[MAXIMUM_PROCESSORS];
++} cpu_override;
+ 
+ static pthread_mutex_t timezone_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+@@ -864,6 +869,7 @@ static DWORD count_bits( ULONG_PTR mask )
+ static BOOL logical_proc_info_ex_add_by_id( LOGICAL_PROCESSOR_RELATIONSHIP rel, DWORD id, ULONG_PTR mask )
+ {
+     SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *dataex;
++    unsigned int host_cpu_id = id;
+     unsigned int ofs = 0;
+ 
+     while (ofs < logical_proc_info_ex_size)
+@@ -893,8 +899,11 @@ static BOOL logical_proc_info_ex_add_by_id( LOGICAL_PROCESSOR_RELATIONSHIP rel,
+         dataex->Processor.Flags = count_bits( mask ) > 1 ? LTP_PC_SMT : 0;
+     else
+         dataex->Processor.Flags = 0;
+-    if (rel == RelationProcessorCore && id / 32 < performance_cores_capacity)
+-        dataex->Processor.EfficiencyClass = (performance_cores[id / 32] >> (id % 32)) & 1;
++    if (cpu_override.mapping.cpu_count && id < cpu_override.mapping.cpu_count)
++        host_cpu_id = cpu_override.mapping.host_cpu_id[id];
++    if (rel == RelationProcessorCore && host_cpu_id / 32 < performance_cores_capacity)
++        dataex->Processor.EfficiencyClass =
++            (performance_cores[host_cpu_id / 32] >> (host_cpu_id % 32)) & 1;
+     else
+         dataex->Processor.EfficiencyClass = 0;
+     dataex->Processor.GroupCount = 1;
+@@ -1107,6 +1116,8 @@ static void fill_performance_core_info(void)
+     char op = ',';
+     ULONG *p;
+ 
++    if (performance_cores_capacity) return;
++
+     fpcore_list = fopen("/sys/devices/cpu_core/cpus", "r");
+     if (!fpcore_list) return;
+ 
+@@ -1137,6 +1148,18 @@ done:
+     fclose(fpcore_list);
+ }
+ 
++static ULONG_PTR map_host_cpu_mask( ULONG_PTR host_mask )
++{
++    ULONG_PTR mask = 0;
++    unsigned int i;
++
++    if (!cpu_override.mapping.cpu_count) return host_mask;
++    for (i = 0; i < cpu_override.mapping.cpu_count; ++i)
++        if (host_mask & ((ULONG_PTR)1 << cpu_override.mapping.host_cpu_id[i]))
++            mask |= (ULONG_PTR)1 << i;
++    return mask;
++}
++
+ /* for 'data', max_len is the array count. for 'dataex', max_len is in bytes */
+ static NTSTATUS create_logical_proc_info(void)
+ {
+@@ -1145,7 +1168,7 @@ static NTSTATUS create_logical_proc_info(void)
+     static const char numa_info[] = "/sys/devices/system/node/node%u/cpumap";
+ 
+     FILE *fcpu_list, *fnuma_list, *f;
+-    unsigned int beg, end, i, j, r, num_cpus = 0, max_cpus = 0;
++    unsigned int beg, end, i, j, r, num_cpus = 0, max_cpus = 0, cpu_id;
+     char op, name[MAX_PATH];
+     ULONG_PTR all_cpus_mask = 0;
+ 
+@@ -1174,6 +1197,12 @@ static NTSTATUS create_logical_proc_info(void)
+         if (op == '-') fscanf(fcpu_list, "%u%c ", &end, &op);
+         else end = beg;
+ 
++        if (cpu_override.mapping.cpu_count)
++        {
++            beg = 0;
++            end = cpu_override.mapping.cpu_count - 1;
++        }
++
+         for(i = beg; i <= end; i++)
+         {
+             unsigned int phys_core = 0;
+@@ -1181,7 +1210,8 @@ static NTSTATUS create_logical_proc_info(void)
+ 
+             if (i > 8 * sizeof(ULONG_PTR)) break;
+ 
+-            snprintf(name, sizeof(name), core_info, i, "physical_package_id");
++            cpu_id = cpu_override.mapping.cpu_count ? cpu_override.mapping.host_cpu_id[i] : i;
++            snprintf(name, sizeof(name), core_info, cpu_id, "physical_package_id");
+             f = fopen(name, "r");
+             if (f)
+             {
+@@ -1207,20 +1237,30 @@ static NTSTATUS create_logical_proc_info(void)
+              */
+ 
+             /* Mask of logical threads sharing same physical core in kernel core numbering. */
+-            snprintf(name, sizeof(name), core_info, i, "thread_siblings");
+-            if(!sysfs_parse_bitmap(name, &thread_mask)) thread_mask = 1<<i;
++            snprintf(name, sizeof(name), core_info, cpu_id, "thread_siblings");
++            if (cpu_override.mapping.cpu_count)
++                thread_mask = cpu_override.siblings_mask[i];
++            else if (!sysfs_parse_bitmap(name, &thread_mask))
++                thread_mask = (ULONG_PTR)1 << i;
+ 
+             /* Needed later for NumaNode and Group. */
+             all_cpus_mask |= thread_mask;
+ 
+-            snprintf(name, sizeof(name), core_info, i, "thread_siblings_list");
+-            f = fopen(name, "r");
+-            if (f)
++            if (cpu_override.mapping.cpu_count)
+             {
+-                fscanf(f, "%d%c", &phys_core, &op);
+-                fclose(f);
++                while (!(thread_mask & ((ULONG_PTR)1 << phys_core))) ++phys_core;
++            }
++            else
++            {
++                snprintf(name, sizeof(name), core_info, i, "thread_siblings_list");
++                f = fopen(name, "r");
++                if (f)
++                {
++                    fscanf(f, "%d%c", &phys_core, &op);
++                    fclose(f);
++                }
++                else phys_core = i;
+             }
+-            else phys_core = i;
+ 
+             if (!logical_proc_info_add_by_id( RelationProcessorCore, phys_core, thread_mask ))
+             {
+@@ -1233,17 +1273,17 @@ static NTSTATUS create_logical_proc_info(void)
+                 CACHE_DESCRIPTOR cache = { .Associativity = 8, .LineSize = 64, .Type = CacheUnified, .Size = 64 * 1024 };
+                 ULONG_PTR mask = 0;
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "shared_cpu_map");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "shared_cpu_map");
+                 if(!sysfs_parse_bitmap(name, &mask)) continue;
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "level");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "level");
+                 f = fopen(name, "r");
+                 if(!f) continue;
+                 fscanf(f, "%u", &r);
+                 fclose(f);
+                 cache.Level = r;
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "ways_of_associativity");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "ways_of_associativity");
+                 if ((f = fopen(name, "r")))
+                 {
+                     fscanf(f, "%u", &r);
+@@ -1251,7 +1291,7 @@ static NTSTATUS create_logical_proc_info(void)
+                     cache.Associativity = r;
+                 }
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "coherency_line_size");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "coherency_line_size");
+                 if ((f = fopen(name, "r")))
+                 {
+                     fscanf(f, "%u", &r);
+@@ -1259,7 +1299,7 @@ static NTSTATUS create_logical_proc_info(void)
+                     cache.LineSize = r;
+                 }
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "size");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "size");
+                 if ((f = fopen(name, "r")))
+                 {
+                     fscanf(f, "%u%c", &r, &op);
+@@ -1269,7 +1309,7 @@ static NTSTATUS create_logical_proc_info(void)
+                     cache.Size = (op=='K' ? r*1024 : r);
+                 }
+ 
+-                snprintf(name, sizeof(name), cache_info, i, j, "type");
++                snprintf(name, sizeof(name), cache_info, cpu_id, j, "type");
+                 if ((f = fopen(name, "r")))
+                 {
+                     fscanf(f, "%s", name);
+@@ -1282,6 +1322,8 @@ static NTSTATUS create_logical_proc_info(void)
+                         cache.Type = CacheUnified;
+                 }
+ 
++                mask = map_host_cpu_mask( mask );
++                if (!mask) continue;
+                 if (!logical_proc_info_add_cache( mask, &cache ))
+                 {
+                     fclose(fcpu_list);
+@@ -1289,6 +1331,7 @@ static NTSTATUS create_logical_proc_info(void)
+                 }
+             }
+         }
++        if (cpu_override.mapping.cpu_count) break;
+     }
+     fclose(fcpu_list);
+ 
+@@ -1316,6 +1359,9 @@ static NTSTATUS create_logical_proc_info(void)
+                 snprintf(name, sizeof(name), numa_info, i);
+                 if (!sysfs_parse_bitmap( name, &mask )) continue;
+ 
++                mask = map_host_cpu_mask( mask );
++                if (!mask) continue;
++
+                 if (!logical_proc_info_add_numa_node( mask, i ))
+                 {
+                     fclose(fnuma_list);
+@@ -1610,6 +1656,187 @@ static NTSTATUS create_logical_proc_info(void)
+ }
+ #endif
+ 
++/*
++ * Proton-compatible CPU topology override syntax:
++ *
++ *   WINE_CPU_TOPOLOGY=<logical-cpu-count>
++ *   WINE_CPU_TOPOLOGY=<logical-cpu-count>:<host-cpu-id>,...
++ *   WINE_CPU_TOPOLOGY=<physical-core-count>s:<host-cpu-id>,...
++ *
++ * The last form reports two SMT siblings for each physical core.  The explicit
++ * mapping forms also translate Windows affinity masks to the selected host CPUs.
++ */
++void fill_cpu_override(void)
++{
++    const char *env_override = getenv("WINE_CPU_TOPOLOGY");
++    unsigned int host_cpu_count, logical_cpu_count, i;
++    unsigned long value;
++    BOOL smt = FALSE;
++    char *s;
++
++    memset( &cpu_override, 0, sizeof(cpu_override) );
++    if (!env_override || !*env_override) return;
++
++#ifdef _SC_NPROCESSORS_ONLN
++    {
++        long count = sysconf(_SC_NPROCESSORS_ONLN);
++        if (count < 1)
++        {
++            ERR("Failed to detect the number of processors.\n");
++            return;
++        }
++        host_cpu_count = count;
++    }
++#elif defined(CTL_HW) && defined(HW_NCPU)
++    {
++        int mib[2] = { CTL_HW, HW_NCPU };
++        int count;
++        size_t len = sizeof(count);
++
++        if (sysctl(mib, 2, &count, &len, NULL, 0) != 0 || count < 1)
++        {
++            ERR("Failed to detect the number of processors.\n");
++            return;
++        }
++        host_cpu_count = count;
++    }
++#else
++    FIXME("Detecting the number of processors is not supported.\n");
++    return;
++#endif
++
++    if (host_cpu_count > MAXIMUM_PROCESSORS)
++    {
++        FIXME("%u CPUs reported, clamping to supported count %u.\n",
++              host_cpu_count, MAXIMUM_PROCESSORS);
++        host_cpu_count = MAXIMUM_PROCESSORS;
++    }
++
++    if (*env_override < '0' || *env_override > '9') goto error;
++    errno = 0;
++    value = strtoul(env_override, &s, 10);
++    if (errno == ERANGE || !value || value > MAXIMUM_PROCESSORS) goto error;
++    logical_cpu_count = value;
++
++    if (!*s)
++    {
++        if (logical_cpu_count >= host_cpu_count)
++        {
++            TRACE("Override CPU count %u is not below host CPU count %u; ignoring.\n",
++                  logical_cpu_count, host_cpu_count);
++            return;
++        }
++
++#ifdef linux
++        {
++            static const char core_info[] = "/sys/devices/system/cpu/cpu%u/topology/%s";
++            ULONG_PTR host_siblings[MAXIMUM_PROCESSORS];
++            unsigned int attempt, count = 0, j;
++            char name[MAX_PATH];
++
++            fill_performance_core_info();
++            for (i = 0; i < host_cpu_count; ++i)
++            {
++                snprintf(name, sizeof(name), core_info, i, "thread_siblings");
++                host_siblings[i] = 0;
++                sysfs_parse_bitmap(name, &host_siblings[i]);
++            }
++
++            for (attempt = 0; attempt < 3; ++attempt)
++            {
++                count = 0;
++                memset( cpu_override.siblings_mask, 0, sizeof(cpu_override.siblings_mask) );
++                for (i = 0; i < host_cpu_count && count < logical_cpu_count; ++i)
++                {
++                    if (attempt < 2 && performance_cores_capacity)
++                    {
++                        if (i / 32 >= performance_cores_capacity) break;
++                        if (!(performance_cores[i / 32] & (1u << (i % 32)))) continue;
++                    }
++
++                    cpu_override.mapping.host_cpu_id[count] = i;
++                    cpu_override.siblings_mask[count] = (ULONG_PTR)1 << count;
++                    for (j = 0; j < count; ++j)
++                    {
++                        if (!(host_siblings[cpu_override.mapping.host_cpu_id[j]] & host_siblings[i]))
++                            continue;
++                        if (!attempt) goto skip_cpu;
++                        cpu_override.siblings_mask[j] |= (ULONG_PTR)1 << count;
++                        cpu_override.siblings_mask[count] |= (ULONG_PTR)1 << j;
++                    }
++                    ++count;
++skip_cpu:
++                    ;
++                }
++                if (count == logical_cpu_count) break;
++            }
++            if (count != logical_cpu_count) goto error;
++        }
++#else
++        for (i = 0; i < logical_cpu_count; ++i)
++        {
++            cpu_override.mapping.host_cpu_id[i] = i;
++            cpu_override.siblings_mask[i] = (ULONG_PTR)1 << i;
++        }
++#endif
++        cpu_override.mapping.cpu_count = logical_cpu_count;
++        goto done;
++    }
++
++    if (tolower((unsigned char)*s) == 's')
++    {
++        if (logical_cpu_count > MAXIMUM_PROCESSORS / 2) goto error;
++        logical_cpu_count *= 2;
++        smt = TRUE;
++        ++s;
++    }
++    if (*s++ != ':') goto error;
++
++    for (i = 0; i < logical_cpu_count; ++i)
++    {
++        unsigned int j;
++        char *next;
++
++        if (i && *s++ != ',') goto error;
++        if (*s < '0' || *s > '9') goto error;
++        errno = 0;
++        value = strtoul(s, &next, 10);
++        if (errno == ERANGE || next == s || value >= host_cpu_count || value >= 64) goto error;
++        for (j = 0; j < i; ++j)
++            if (cpu_override.mapping.host_cpu_id[j] == value) goto error;
++
++        cpu_override.mapping.host_cpu_id[i] = value;
++        cpu_override.siblings_mask[i] = smt ? (ULONG_PTR)3 << (i & ~1) : (ULONG_PTR)1 << i;
++        s = next;
++    }
++    if (*s) goto error;
++    cpu_override.mapping.cpu_count = logical_cpu_count;
++
++done:
++    if (ERR_ON(ntdll))
++    {
++        MESSAGE("wine: overriding CPU configuration, %u logical CPUs, host CPUs ",
++                cpu_override.mapping.cpu_count);
++        for (i = 0; i < cpu_override.mapping.cpu_count; ++i)
++        {
++            if (i) MESSAGE(",");
++            MESSAGE("%u", cpu_override.mapping.host_cpu_id[i]);
++        }
++        MESSAGE(".\n");
++    }
++    return;
++
++error:
++    memset( &cpu_override, 0, sizeof(cpu_override) );
++    ERR("Invalid WINE_CPU_TOPOLOGY string %s. Expected <count>, <count>:<host CPUs>, or <cores>s:<host CPUs>.\n",
++        debugstr_a(env_override));
++}
++
++const struct cpu_topology_override *get_cpu_topology_override(void)
++{
++    return cpu_override.mapping.cpu_count ? &cpu_override.mapping : NULL;
++}
++
+ #ifdef linux
+ 
+ static double tsc_from_jiffies[MAXIMUM_PROCESSORS];
+@@ -1619,15 +1846,18 @@ static void init_tsc_frequency(void)
+     unsigned long clk_tck = sysconf( _SC_CLK_TCK );
+     char filename[128];
+     unsigned long val;
+-    unsigned int i;
++    unsigned int count, host_cpu, i;
+     FILE *f;
+ 
+-    for (i = 0; i < MAXIMUM_PROCESSORS; ++i)
++    count = cpu_override.mapping.cpu_count ? cpu_override.mapping.cpu_count : MAXIMUM_PROCESSORS;
++    for (i = 0; i < count; ++i)
+     {
+-        if (system_cpu_mask && !(system_cpu_mask & ((ULONG_PTR)1 << i))) continue;
+-        snprintf( filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/base_frequency", i );
+-        if (!(f = fopen( filename, "r" ))) break;
+-        if (fscanf( f, "%lu", &val ) == 1) tsc_from_jiffies[i] = 1000.0 * val / clk_tck;
++        host_cpu = cpu_override.mapping.cpu_count ? cpu_override.mapping.host_cpu_id[i] : i;
++        if (!cpu_override.mapping.cpu_count && system_cpu_mask &&
++            !(system_cpu_mask & ((ULONG_PTR)1 << i))) continue;
++        snprintf( filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/base_frequency", host_cpu );
++        if (!(f = fopen( filename, "r" ))) continue;
++        if (fscanf( f, "%lu", &val ) == 1) tsc_from_jiffies[host_cpu] = 1000.0 * val / clk_tck;
+         fclose( f );
+     }
+ }
+@@ -1728,7 +1958,7 @@ void init_cpu_info(void)
+     num = 1;
+     FIXME("Detecting the number of processors is not supported.\n");
+ #endif
+-    peb->NumberOfProcessors = num;
++    peb->NumberOfProcessors = cpu_override.mapping.cpu_count ? cpu_override.mapping.cpu_count : num;
+     init_cpu_model();
+     get_random( &process_cookie, sizeof(process_cookie) );
+ }
+@@ -2699,7 +2929,7 @@ static void get_performance_info( SYSTEM_PERFORMANCE_INFORMATION *info )
+ 
+ static void get_cpu_idle_cycle_times( ULONG64 *times )
+ {
+-    unsigned int index, host_index, count;
++    unsigned int index, host_index, count, virtual_index;
+     char line[256], name[32];
+     unsigned long long idle;
+     FILE *f;
+@@ -2711,15 +2941,27 @@ static void get_cpu_idle_cycle_times( ULONG64 *times )
+     fgets( line, sizeof(line), f );
+ 
+     index = 0;
+-    while (fgets( line, sizeof(line), f ) && index < peb->NumberOfProcessors)
++    while (fgets( line, sizeof(line), f ) &&
++           (cpu_override.mapping.cpu_count || index < peb->NumberOfProcessors))
+     {
+         count = sscanf(line, "%s %*u %*u %*u %llu", name, &idle);
+ 
+         if (count < 2 || strncmp( name, "cpu", 3 )) break;
+         host_index = atoi( name + 3 );
+-        if (system_cpu_mask && !(system_cpu_mask & ((ULONG_PTR)1 << host_index))) continue;
+-        times[index] = idle * tsc_from_jiffies[host_index];
+-        ++index;
++        if (cpu_override.mapping.cpu_count)
++        {
++            for (virtual_index = 0; virtual_index < cpu_override.mapping.cpu_count; ++virtual_index)
++                if (cpu_override.mapping.host_cpu_id[virtual_index] == host_index)
++                {
++                    times[virtual_index] = idle * tsc_from_jiffies[host_index];
++                    break;
++                }
++        }
++        else
++        {
++            if (system_cpu_mask && !(system_cpu_mask & ((ULONG_PTR)1 << host_index))) continue;
++            times[index++] = idle * tsc_from_jiffies[host_index];
++        }
+     }
+ 
+     fclose( f );
+@@ -3472,8 +3714,23 @@ NTSTATUS WINAPI NtQuerySystemInformation( SYSTEM_INFORMATION_CLASS class,
+                     for (i = 0; i + 5 < count; ++i) sys += remainder[i];
+                     sys += idle;
+                     usr += nice;
+-                    id = atoi( name + 3 ) + 1;
+-                    if (id > out_cpus) break;
++                    if (cpu_override.mapping.cpu_count)
++                    {
++                        unsigned int host_cpu, virtual_cpu;
++
++                        if (!name[3]) continue;
++                        host_cpu = atoi( name + 3 );
++                        for (virtual_cpu = 0; virtual_cpu < cpu_override.mapping.cpu_count; ++virtual_cpu)
++                            if (cpu_override.mapping.host_cpu_id[virtual_cpu] == host_cpu) break;
++                        if (virtual_cpu == cpu_override.mapping.cpu_count) continue;
++                        id = virtual_cpu + 1;
++                    }
++                    else id = atoi( name + 3 ) + 1;
++                    if (id > out_cpus)
++                    {
++                        if (cpu_override.mapping.cpu_count) continue;
++                        break;
++                    }
+                     if (id > cpus) cpus = id;
+                     sppi[id-1].IdleTime.QuadPart   = (ULONGLONG)idle * 10000000 / clk_tck;
+                     sppi[id-1].KernelTime.QuadPart = (ULONGLONG)sys * 10000000 / clk_tck;
+@@ -4647,7 +4904,10 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input,
+             FILE* f;
+ 
+             for(i = 0; i < out_cpus; i++) {
+-                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", i);
++                unsigned int host_cpu = cpu_override.mapping.cpu_count
++                        ? cpu_override.mapping.host_cpu_id[i] : i;
++
++                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", host_cpu);
+                 f = fopen(filename, "r");
+                 if (f && (fscanf(f, "%u", &val) == 1)) {
+                     cpu_power[i].MaxMhz = val / 1000;
+@@ -4666,7 +4926,7 @@ NTSTATUS WINAPI NtPowerInformation( POWER_INFORMATION_LEVEL level, void *input,
+                     if(f) fclose(f);
+                 }
+ 
+-                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", i);
++                snprintf(filename, sizeof(filename), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", host_cpu);
+                 f = fopen(filename, "r");
+                 if(f && (fscanf(f, "%u", &val) == 1)) {
+                     cpu_power[i].MhzLimit = val / 1000;
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 546963a424155ce3d1d9566665ad665b929ab193..6abc8fcdf873746bae022936722a2f9f91b3959d 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -2716,7 +2716,18 @@ ULONG WINAPI NtGetCurrentProcessorNumber(void)
+ 
+ #if defined(HAVE_SCHED_GETCPU)
+     int res = sched_getcpu();
+-    if (res >= 0) return res;
++    if (res >= 0)
++    {
++        const struct cpu_topology_override *override = get_cpu_topology_override();
++        unsigned int i;
++
++        if (!override) return res;
++        for (i = 0; i < override->cpu_count; ++i)
++            if (override->host_cpu_id[i] == res) return i;
++
++        WARN("Thread is running on host CPU %d outside WINE_CPU_TOPOLOGY; reporting CPU 0.\n", res);
++        return 0;
++    }
+ #elif defined(__APPLE__) && defined(MAC_OS_VERSION_11_0)
+     if (__builtin_available( macOS 11.0, * ))
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c8ca97d21a0163099dcba8a0dc7a8b10b8aa31bc..5a9d3779d6950f20c07f97259a4267d24fe48d22 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -388,8 +388,10 @@ extern NTSTATUS open_unix_file( HANDLE *handle, const char *unix_name, ACCESS_MA
+                                 ULONG options, void *ea_buffer, ULONG ea_length );
+ extern NTSTATUS get_device_info( int fd, struct _FILE_FS_DEVICE_INFORMATION *info );
+ extern void init_files(void);
++extern void fill_cpu_override(void);
+ extern void init_cpu_info(void);
+ extern void init_shared_data_cpuinfo( struct _KUSER_SHARED_DATA *data );
++extern const struct cpu_topology_override *get_cpu_topology_override(void);
+ extern void file_complete_async( HANDLE handle, unsigned int options, HANDLE event, PIO_APC_ROUTINE apc, void *apc_user,
+                                  IO_STATUS_BLOCK *io, NTSTATUS status, ULONG_PTR information );
+ extern void set_async_direct_result( HANDLE *async_handle, unsigned int options, IO_STATUS_BLOCK *io,
+diff --git a/include/wine/server_protocol.h b/include/wine/server_protocol.h
+index efc1cbe76c8435da0df14a5b16a456c2fdb2659c..6c60c77483499e8944bf7cdb89b3e4d83d9a14ec 100644
+--- a/include/wine/server_protocol.h
++++ b/include/wine/server_protocol.h
+@@ -1185,6 +1185,13 @@ struct get_startup_info_reply
+ };
+ 
+ 
++struct cpu_topology_override
++{
++    unsigned int cpu_count;
++    unsigned char host_cpu_id[64];
++};
++
++
+ 
+ struct init_process_done_request
+ {
+@@ -1211,6 +1218,7 @@ struct init_first_thread_request
+     int          reply_fd;
+     int          wait_fd;
+     unsigned int page_size;
++    /* VARARG(cpu_override,cpu_topology_override); */
+     char __pad_36[4];
+ };
+ struct init_first_thread_reply
+@@ -7158,6 +7166,6 @@ union generic_reply
+     struct d3dkmt_mutex_release_reply d3dkmt_mutex_release_reply;
+ };
+ 
+-#define SERVER_PROTOCOL_VERSION 956
++#define SERVER_PROTOCOL_VERSION 957
+ 
+ #endif /* __WINE_WINE_SERVER_PROTOCOL_H */
+diff --git a/server/process.c b/server/process.c
+index 077dc42edc48246e63498a57d12ae600249e9b87..7aa8dabc30e37976e43478a1e1624640509c28cf 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -703,6 +703,8 @@ struct process *create_process( int fd, struct process *parent, unsigned int fla
+     process->rawinput_mouse  = NULL;
+     process->rawinput_kbd    = NULL;
+     memset( &process->image_info, 0, sizeof(process->image_info) );
++    process->cpu_override.cpu_count = 0;
++    memset( process->wine_cpu_id_from_host, 0xff, sizeof(process->wine_cpu_id_from_host) );
+     list_init( &process->rawinput_entry );
+     list_init( &process->kernel_object );
+     list_init( &process->thread_list );
+diff --git a/server/process.h b/server/process.h
+index dff766d60d3c99361a19e7133420abfe22daeb09..64e342fd0d49f1cb29c5ae982838b71bd4e33dd3 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -90,6 +90,8 @@ struct process
+     struct list          rawinput_entry;  /* entry in the rawinput process list */
+     struct list          kernel_object;   /* list of kernel object pointers */
+     struct pe_image_info image_info;      /* main exe image info */
++    struct cpu_topology_override cpu_override; /* overridden CPUs to host CPUs mapping */
++    unsigned char        wine_cpu_id_from_host[64]; /* host to overridden CPU mapping */
+ };
+ 
+ /* process functions */
+diff --git a/server/protocol.def b/server/protocol.def
+index 30235dfe5fb888dec8574800ac61a8200fccbb2d..b5476b9ca8ddc2891b7602baa1a9376039148d9a 100644
+--- a/server/protocol.def
++++ b/server/protocol.def
+@@ -1176,6 +1176,13 @@ typedef volatile struct
+ @END
+ 
+ 
++struct cpu_topology_override
++{
++    unsigned int cpu_count;
++    unsigned char host_cpu_id[64];
++};
++
++
+ /* Signal the end of the process initialization */
+ @REQ(init_process_done)
+     client_ptr_t teb;          /* TEB of new thread (in process address space) */
+@@ -1193,6 +1200,7 @@ typedef volatile struct
+     int          reply_fd;     /* fd for reply pipe */
+     int          wait_fd;      /* fd for blocking calls pipe */
+     unsigned int page_size;    /* client page size */
++    VARARG(cpu_override,cpu_topology_override); /* overridden CPUs to host CPUs mapping */
+ @REPLY
+     process_id_t pid;          /* process id of the new thread's process */
+     thread_id_t  tid;          /* thread id of the new thread */
+diff --git a/server/ptrace.c b/server/ptrace.c
+index 2e6d93b7214b73b5ba7f5541932ea3111ed15a6f..66389956bfab2a10e68f195e95c60d4cf9dfda82 100644
+--- a/server/ptrace.c
++++ b/server/ptrace.c
+@@ -127,6 +127,47 @@ static const char *get_signal_name( int sig )
+     }
+ }
+ 
++/* terminate a thread after unwinding the ptrace/signal callback that detected its Unix exit */
++static void terminate_exited_unix_thread( void *private )
++{
++    struct thread *thread = private;
++
++    if (thread->state == RUNNING) kill_thread( thread, 0 );
++    release_object( thread );
++}
++
++/* record an unexpected Unix thread exit and schedule safe server-side cleanup */
++static void handle_unix_thread_exit( struct thread *thread, int exit_code, const char *reason )
++{
++    int unix_pid = thread->unix_pid;
++    int unix_tid = thread->unix_tid;
++
++    thread->unix_pid = -1;
++    thread->unix_tid = -1;
++
++    if (thread->state != RUNNING)
++    {
++        if (debug_level)
++            fprintf( stderr, "%04x: *unix exit* pid=%d tid=%d %s\n",
++                     thread->id, unix_pid, unix_tid, reason );
++        return;
++    }
++
++    if (!thread->exit_code) thread->exit_code = exit_code;
++    fprintf( stderr, "%04x: Unix thread pid=%d tid=%d exited unexpectedly (%s); "
++             "terminating Windows thread\n", thread->id, unix_pid, unix_tid, reason );
++
++    /* kill_thread() drops the running-thread and initial object references. Keep
++     * one until a zero-delay callback can run outside the current list traversal
++     * or ptrace caller. */
++    grab_object( thread );
++    if (!add_timeout_user( 0, terminate_exited_unix_thread, thread ))
++    {
++        fprintf( stderr, "%04x: failed to schedule cleanup for exited Unix thread\n", thread->id );
++        release_object( thread );
++    }
++}
++
+ /* handle a status returned by waitpid */
+ static int handle_child_status( struct thread *thread, int pid, int status, int want_sig )
+ {
+@@ -144,17 +185,22 @@ static int handle_child_status( struct thread *thread, int pid, int status, int
+     }
+     if (thread && (WIFSIGNALED(status) || WIFEXITED(status)))
+     {
+-        thread->unix_pid = -1;
+-        thread->unix_tid = -1;
+-        if (debug_level)
++        char reason[32];
++        int exit_code;
++
++        if (WIFSIGNALED(status))
++        {
++            int signal = WTERMSIG(status);
++
++            exit_code = 128 + signal;
++            snprintf( reason, sizeof(reason), "%s", get_signal_name( signal ));
++        }
++        else
+         {
+-            if (WIFSIGNALED(status))
+-                fprintf( stderr, "%04x: *exited* %s\n",
+-                         thread->id, get_signal_name( WTERMSIG(status) ));
+-            else
+-                fprintf( stderr, "%04x: *exited* status=%d\n",
+-                         thread->id, WEXITSTATUS(status) );
++            exit_code = WEXITSTATUS(status);
++            snprintf( reason, sizeof(reason), "status=%d", exit_code );
+         }
++        handle_unix_thread_exit( thread, exit_code, reason );
+     }
+     return 0;
+ }
+@@ -203,8 +249,7 @@ static int waitpid_thread( struct thread *thread, int signal )
+             }
+             else if (errno == ECHILD)  /* must have died */
+             {
+-                thread->unix_pid = -1;
+-                thread->unix_tid = -1;
++                handle_unix_thread_exit( thread, STATUS_UNSUCCESSFUL, "waitpid returned ECHILD" );
+             }
+             else perror( "waitpid" );
+             stop_watchdog();
+@@ -232,6 +277,15 @@ static inline int tkill( int tgid, int pid, int sig )
+ #endif
+ }
+ 
++/* Confirm ambiguous ptrace ESRCH failures with a thread-directed liveness probe. */
++static int unix_thread_is_dead( struct thread *thread )
++{
++    int ret = tkill( thread->unix_pid, thread->unix_tid, 0 );
++
++    if (ret == -1 && errno == ENOSYS) ret = kill( thread->unix_pid, 0 );
++    return ret == -1 && errno == ESRCH;
++}
++
+ /* initialize the process tracing mechanism */
+ void init_tracing_mechanism(void)
+ {
+@@ -258,11 +312,13 @@ int send_thread_signal( struct thread *thread, int sig )
+     {
+         ret = tkill( thread->unix_pid, thread->unix_tid, sig );
+         if (ret == -1 && errno == ENOSYS) ret = kill( thread->unix_pid, sig );
+-    }
+-    if (ret == -1 && errno == ESRCH) /* thread got killed */
+-    {
+-        thread->unix_pid = -1;
+-        thread->unix_tid = -1;
++        if (ret == -1 && errno == ESRCH) /* thread got killed */
++        {
++            char reason[48];
++
++            snprintf( reason, sizeof(reason), "signal %s returned ESRCH", get_signal_name( sig ));
++            handle_unix_thread_exit( thread, STATUS_UNSUCCESSFUL, reason );
++        }
+     }
+ 
+     if (debug_level && ret != -1)
+@@ -276,7 +332,8 @@ static void resume_after_ptrace( struct thread *thread )
+     if (thread->unix_pid == -1) return;
+     if (ptrace( PTRACE_DETACH, get_ptrace_pid(thread), (caddr_t)1, 0 ) == -1)
+     {
+-        if (errno == ESRCH) thread->unix_pid = thread->unix_tid = -1;  /* thread got killed */
++        if (errno == ESRCH && unix_thread_is_dead( thread ))
++            handle_unix_thread_exit( thread, STATUS_UNSUCCESSFUL, "PTRACE_DETACH returned ESRCH" );
+     }
+ }
+ 
+@@ -290,7 +347,8 @@ static int suspend_for_ptrace( struct thread *thread )
+     /* this may fail if the client is already being debugged */
+     if (ptrace( PTRACE_ATTACH, get_ptrace_pid(thread), 0, 0 ) == -1)
+     {
+-        if (errno == ESRCH) thread->unix_pid = thread->unix_tid = -1;  /* thread got killed */
++        if (errno == ESRCH && unix_thread_is_dead( thread ))
++            handle_unix_thread_exit( thread, STATUS_UNSUCCESSFUL, "PTRACE_ATTACH returned ESRCH" );
+         goto error;
+     }
+     if (waitpid_thread( thread, SIGSTOP )) return 1;
+diff --git a/server/request_trace.h b/server/request_trace.h
+index 497c88e6c2fea1e4ac855ceb28bf8b588190e679..e0eb8162e7739e47b0ceb94254e787fed712dd32 100644
+--- a/server/request_trace.h
++++ b/server/request_trace.h
+@@ -24,6 +24,7 @@ static void dump_varargs_apc_result( const char *prefix, data_size_t size );
+ static void dump_varargs_bytes( const char *prefix, data_size_t size );
+ static void dump_varargs_class_info( const char *prefix, data_size_t size );
+ static void dump_varargs_contexts( const char *prefix, data_size_t size );
++static void dump_varargs_cpu_topology_override( const char *prefix, data_size_t size );
+ static void dump_varargs_cursor_positions( const char *prefix, data_size_t size );
+ static void dump_varargs_debug_event( const char *prefix, data_size_t size );
+ static void dump_varargs_directory_entries( const char *prefix, data_size_t size );
+@@ -145,6 +146,7 @@ static void dump_init_first_thread_request( const struct init_first_thread_reque
+     fprintf( stderr, ", reply_fd=%d", req->reply_fd );
+     fprintf( stderr, ", wait_fd=%d", req->wait_fd );
+     fprintf( stderr, ", page_size=%08x", req->page_size );
++    dump_varargs_cpu_topology_override( ", cpu_override=", cur_size );
+ }
+ 
+ static void dump_init_first_thread_reply( const struct init_first_thread_reply *req )
+diff --git a/server/thread.c b/server/thread.c
+index 19c928f7beed5cec37ce068d791fb8cfea029788..e2b693562a10528e8dc18050f53533d0b3984159 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -801,7 +801,15 @@ int set_thread_affinity( struct thread *thread, affinity_t affinity )
+ 
+         CPU_ZERO( &set );
+         for (i = 0, mask = 1; mask; i++, mask <<= 1)
+-            if (affinity & mask) CPU_SET( i, &set );
++        {
++            if (!(affinity & mask)) continue;
++            if (thread->process->cpu_override.cpu_count)
++            {
++                if (i >= thread->process->cpu_override.cpu_count) break;
++                CPU_SET( thread->process->cpu_override.host_cpu_id[i], &set );
++            }
++            else CPU_SET( i, &set );
++        }
+ 
+         ret = sched_setaffinity( thread->unix_tid, sizeof(set), &set );
+     }
+@@ -820,8 +828,19 @@ affinity_t get_thread_affinity( struct thread *thread )
+         unsigned int i;
+ 
+         if (!sched_getaffinity( thread->unix_tid, sizeof(set), &set ))
++        {
+             for (i = 0; i < 8 * sizeof(mask); i++)
+-                if (CPU_ISSET( i, &set )) mask |= (affinity_t)1 << i;
++            {
++                unsigned int wine_cpu;
++
++                if (!CPU_ISSET( i, &set )) continue;
++                if (!thread->process->cpu_override.cpu_count)
++                    mask |= (affinity_t)1 << i;
++                else if ((wine_cpu = thread->process->wine_cpu_id_from_host[i]) <
++                         thread->process->cpu_override.cpu_count)
++                    mask |= (affinity_t)1 << wine_cpu;
++            }
++        }
+     }
+ #endif
+     if (!mask) mask = ~(affinity_t)0;
+@@ -1760,8 +1779,36 @@ static int init_thread( struct thread *thread, int reply_fd, int wait_fd )
+ DECL_HANDLER(init_first_thread)
+ {
+     struct process *process = current->process;
++    const struct cpu_topology_override *cpu_override = get_req_data();
++    data_size_t cpu_override_size = get_req_data_size();
++    unsigned int i;
+     int fd;
+ 
++    if (cpu_override_size)
++    {
++        if (cpu_override_size != sizeof(*cpu_override) || !cpu_override->cpu_count ||
++            cpu_override->cpu_count > ARRAY_SIZE(process->wine_cpu_id_from_host))
++        {
++            set_error( STATUS_INVALID_PARAMETER );
++            return;
++        }
++
++        memset( process->wine_cpu_id_from_host, 0xff, sizeof(process->wine_cpu_id_from_host) );
++        for (i = 0; i < cpu_override->cpu_count; ++i)
++        {
++            unsigned int host_cpu = cpu_override->host_cpu_id[i];
++
++            if (host_cpu >= ARRAY_SIZE(process->wine_cpu_id_from_host) ||
++                process->wine_cpu_id_from_host[host_cpu] != 0xff)
++            {
++                set_error( STATUS_INVALID_PARAMETER );
++                return;
++            }
++            process->wine_cpu_id_from_host[host_cpu] = i;
++        }
++        process->cpu_override = *cpu_override;
++    }
++
+     process->page_size = req->page_size;
+     if (!init_thread( current, req->reply_fd, req->wait_fd )) return;
+ 
+diff --git a/server/trace.c b/server/trace.c
+index 0731063f8e3e27bbee5d171708fffdc34779972d..a04dfa21c4cbdcc4953328d4ece9d18e20decfbb 100644
+--- a/server/trace.c
++++ b/server/trace.c
+@@ -1524,6 +1524,25 @@ static void dump_varargs_handle_infos( const char *prefix, data_size_t size )
+     fputc( '}', stderr );
+ }
+ 
++static void dump_varargs_cpu_topology_override( const char *prefix, data_size_t size )
++{
++    const struct cpu_topology_override *topology = cur_data;
++    unsigned int count, i;
++
++    fprintf( stderr, "%s{", prefix );
++    if (size >= sizeof(*topology))
++    {
++        count = min( topology->cpu_count, ARRAY_SIZE(topology->host_cpu_id) );
++        for (i = 0; i < count; ++i)
++        {
++            if (i) fputc( ',', stderr );
++            fprintf( stderr, "%u", topology->host_cpu_id[i] );
++        }
++    }
++    fputc( '}', stderr );
++    remove_data( size );
++}
++
+ static void dump_varargs_tcp_connections( const char *prefix, data_size_t size )
+ {
+     static const char * const state_names[] = {
