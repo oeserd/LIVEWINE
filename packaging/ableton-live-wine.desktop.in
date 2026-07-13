@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Ableton Live 12 Suite
+GenericName=Digital Audio Workstation
+Comment=Create, record, and perform music
+Exec=@PROJECT_ROOT@/launch-ableton.sh
+TryExec=@PROJECT_ROOT@/launch-ableton.sh
+Icon=@PROJECT_ROOT@/ableton-prefix/drive_c/ProgramData/Ableton/Live 12 Suite/Resources/Icons/live_suite.ico
+Terminal=false
+StartupNotify=true
+StartupWMClass=ableton live 12 suite.exe
+Categories=AudioVideo;Audio;Music;
+Keywords=Ableton;Live;DAW;Audio;Music;
